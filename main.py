@@ -40,6 +40,7 @@ for text, score, box in list(zip(texts, scores, boxes))[:10]:
 
 processed_img = page['doc_preprocessor_res']['output_img'] # Get the preprocessed image from the OCR results
 img_plot = processed_img.copy() # Create a copy of the image for visualization
+show_text = False
 
 for text, box in zip(texts, boxes):
     pts = np.array(box, dtype=int)
@@ -69,7 +70,8 @@ class OCRRegion:
         y_coords = [p[1] for p in self.bbox]
         return [min(x_coords), min(y_coords), max(x_coords), max(y_coords)]
 
-ocr_regions: List[OCRRegion] = []
+ocr_regions: List[OCRRegion] = [] # Create instance of OCRRegion dataclass 
+                                 #for each detected text region and store in a list
 for text, score, box in zip(texts, scores, boxes):
     ocr_regions.append(OCRRegion(
         text=text, 
@@ -81,13 +83,13 @@ print(f"Stored {len(ocr_regions)} OCR regions")
 
 #####
 # LayoutLM Reading order, LayoutReader which uses LayoutLMv3 model
-from transformers import LayoutLMvForTokenClassification
+from transformers import LayoutLMv3ForTokenClassification, LayoutLMvForTokenClassification
 from helpers import boxes2inputs, prepare_inputs, parse_logits
 
 # Load Layoutreader model
 print('Loading LayoutReader model...')
-model_slug = "hantian/layoutreader" # You can replace this with your own model slug if you have a custom trained model
-layout_model = LayoutLMvForTokenClassification.from_pretrained(model_slug)
+model_slug = "hantian/layoutreader"
+layout_model = LayoutLMv3ForTokenClassification.from_pretrained(model_slug) 
 print('Model loaded successfully.')
 
 ## Determine reading order
@@ -98,14 +100,14 @@ def get_reading_order(ocr_regions):
     Returns a list of reading order positions for each region index.    
     """
     # 1. Calculate image dimensions from bounding boxes (with some padding)
-    max_x = max_y = 0
+    max_x_coord = max_y_coord = 0
     for region in ocr_regions:
         x1, y1, x2, y2 = region.bbox_xyxy
-        max_x = max(max_x, x2)
-        max_y = max(max_y, y2)
+        max_x_coord = max(max_x_coord, x2)
+        max_y_coord = max(max_y_coord, y2)
 
-    image_width = max_x * 1.05  # Add 5% padding
-    image_height = max_y * 1.05
+    image_width = max_x_coord * 1.05  # Add 5% padding
+    image_height = max_y_coord * 1.05
 
     # 2. Convert bboxes to LayoutReader format (normalized to 0-1000)
     boxes = []
@@ -139,7 +141,7 @@ print(f"First 20 positons: {reading_order[:20]}")
 ### READING ORDER VISUALIZATION
 ### Visualize reading order with numbered overlays on each region. Number corresponds to reading order position (1 = first read, etc.)
 
-import matplotlip.patches as patches
+import matplotlib.patches as patches
 
 def visualize_reading_order(ocr_regions, image_array, reading_order, title="Reading Order Visualization"):
     """
@@ -194,7 +196,7 @@ def get_ordered_text(ocr_regions, reading_order):
                         ocr_regions[i]) for i in range(len(ocr_regions))]
     
     # 2. Sort by reading position
-    indexed_regions.sort(key=lambda x: x[0])  
+    indexed_regions.sort(key=lambda x: x[0])  # Sort by reading order position (x[0])
     
     # 3. Extract ordered text info
     ordered_text = []
@@ -256,6 +258,8 @@ layout_results[0:5]
 
 # LAYOUT REGION DATA CLASS
 ## Create a Layout Region dataclass to store the layout detection results in a structured format
+
+@dataclass
 class LayoutRegion:
     region_id: int
     region_type: str
@@ -380,4 +384,155 @@ for j in range(i+1, len(axes)):
 
 plt.tight_layout()
 plt.show()
+
+##### AGENT TOOL INTEGRATION
+# Two specialized VLM tools for agents: Analyze Chart and Analyze Table
+from langchain.tools import tool
+from langchain_openai import ChatOpenAI
+from langchain.schema import HumanMessage
+
+# initialize VLM for tools
+vlm = ChatOpenAI(model="gpt-4o-mini, temperature=0")
+
+
+######## CHART ANALYSIS TOOL PROMOPT
+# Tool prompts
+CHART_ANALYSIS_PROMPT = """You are a Chart Analysis specialist. 
+Analyze this chart/figure image and extract:
+
+1. **Chart Type**: (line, bar, scatter, pie, etc.)
+2. **Title**: (if visible)
+3. **Axes**: X-axis label, Y-axis label, and tick values
+4. **Data Points**: Key values (peaks, troughs, endpoints)
+5. **Trends**: Overall pattern description
+6. **Legend**: (if present)
+
+Return a JSON object with this structure:
+```json
+{{
+  "chart_type": "...",
+  "title": "...",
+  "x_axis": {{"label": "...", "ticks": [...]}},
+  "y_axis": {{"label": "...", "ticks": [...]}},
+  "key_data_points": [...],
+  "trends": "...",
+  "legend": [...]
+}}
+```
+"""
+### TABLE ANALYSIS TOOL PROMPT
+TABLE_ANALYSIS_PROMPT = """You are a Table Extraction specialist. 
+Extract structured data from this table image.
+
+1. **Identify Structure**: 
+    - Column headers, row labels, data cells
+2. **Extract All Data**: 
+    - Preserve exact values and alignment
+3. **Handle Special Cases**: 
+    - Merged cells, empty cells (mark as null), multi-line headers
+
+Return a JSON object with this structure:
+```json
+{{
+  "table_title": "...",
+  "column_headers": ["header1", "header2", ...],
+  "rows": [
+    {{"row_label": "...", "values": [val1, val2, ...]}},
+    ...
+  ],
+  "notes": "any footnotes or source info"
+}}
+```
+"""
+## Call VLM with multimodal messages containing prompt and base64-encoded image. 
+# The VLM will analyze the image based on the prompt and return the extracted information in JSON format.
+def call_vlm_with_image(image_base64: str, prompt: str) -> str:
+    """Call VLM with an image and prompt."""
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": prompt},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{image_base64}"}
+            }
+        ]
+    )
+    response = vlm.invoke([message])
+    return response.content
+
+
+# Creating Analyze Chart tool, @tool.tool decorator is used to define a tool that can be called by agents.
+@tool
+def AnalyzeChart(region_id: int) -> str:
+    """Analyze a chart or figure region using VLM. 
+    Use this tool when you need to extract data from charts, graphs, or figures.
+    
+    Args:
+        region_id: The ID of the layout region to analyze (must be a chart/figure type)
+    
+    Returns:
+        JSON string with chart type, axes, data points, and trends
+    """
+    if region_id not in region_images:
+        return f"Error: Region ID {region_id} not found. Available regions: {list(region_images.keys())}"
+    
+    region_data = region_images[region_id]
+
+    if region_data['type'] not in ['chart', 'figure']:
+        return f"Warning: Region {region_id} is type '{region_data['type']}', not a chart/figure. Proceeding anyway."
+    
+    result = call_vlm_with_image(region_data['base64'], CHART_ANALYSIS_PROMPT)
+    return result
+
+print("AnalyzeChart tool defined.")
+
+#### CREATING ANALYZE TABLE TOOL
+@tool
+def AnalyzeTable(region_id: int) -> str:
+    """
+    Extract structured data from a table region using VLM.
+    Use this tool when you need to extract tabular data 
+    with headers and rows.
+    
+    Args:
+        region_id: The ID of the layout region to analyze (must be a table type)
+    
+    Returns:
+        JSON string with table headers, rows, and any notes
+    """
+    if region_id not in region_images:
+        return f"Error: Region {region_id} not found. Available regions: {list(region_images.keys())}"
+    
+    region_data = region_images[region_id]
+    
+    if region_data['type'] != 'table':
+        return f"Warning: Region {region_id} is type '{region_data['type']}', not a table. Proceeding anyway."
+    
+    result = call_vlm_with_image(region_data['base64'], TABLE_ANALYSIS_PROMPT)
+    return result
+
+print("AnalyzeTable tool defined")
+
+#### TESTING THE Agentic Tools
+#Test tools individually to verify VLM connection and prompt effectiveness
+# Test the AnalyzeChart tool 
+print("Testing AnalyzeChart...")
+chart_regions = [r for r in layout_regions if r.region_type in ['chart', 'figure']]
+if chart_regions:
+    test_result = AnalyzeChart.invoke({"region_id": chart_regions[0].region_id})
+    print(f"Chart analysis result:\n{test_result[:800]}...")
+else:
+    print("No chart regions found")
+
+# Test agent table analyse tool
+print("Testing AnalyzeTable...")
+table_regions = [r for r in layout_regions if r.region_type == 'table']
+if table_regions:
+    test_result = AnalyzeTable.invoke({"region_id": table_regions[0].region_id})
+    print(f"Table analysis result:\n{test_result[:500]}...")
+else:
+    print("No table regions found")
+
+
+###### BUILDING THE LANGCHAIN AGENT to orchestrate all components
 
