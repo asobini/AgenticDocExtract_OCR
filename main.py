@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from pyparsing import Combine
 
 _ = load_dotenv(override=True)
 
@@ -535,4 +536,125 @@ else:
 
 
 ###### BUILDING THE LANGCHAIN AGENT to orchestrate all components
+# 1 Receive question about document
+# 2 Read system prompt with OCR text and layout info
+# 3 Decide whether to answer from text or use tools
+# 4 Call appropriate tools for visual content
+# 5 Combine information into coherent response
 
+## VARIFY DATA STRUCTURE FOR AGENT
+ordered_text[0]
+
+layout_regions[0]
+
+
+#Prepare context for the agent
+def format_ordered_text(ordered_text, max_items=50):
+    """Format ordered text for the system prompt."""
+    lines = []
+    for item in ordered_text[:max_items]:
+        lines.append(f"[{item['position']}] {item['text']}")
+    
+    if len(ordered_text) > max_items:
+        lines.append(f"... and {len(ordered_text) - max_items} more text regions")
+    
+    return "\n".join(lines)
+
+def format_layout_regions(layout_regions):
+    """Format layout regions for the system prompt."""
+    lines = []
+    for region in layout_regions:
+        lines.append(f"  - Region {region.region_id}: {region.region_type} (confidence: {region.confidence:.3f})")
+    return "\n".join(lines)
+
+# Create the formatted strings
+ordered_text_str = format_ordered_text(ordered_text)
+layout_regions_str = format_layout_regions(layout_regions)
+
+print("Formatted context for agent:")
+print(f"- Ordered text: {len(ordered_text_str)} chars")
+print(f"- Layout regions: {len(layout_regions_str)} chars")
+
+
+# System prompt for the agent
+SYSTEM_PROMPT = f"""You are a Document Intelligence Agent. 
+You analyze documents by combining OCR text with visual analysis tools.
+
+## Document Text (in reading order)
+The following text was extracted using OCR and ordered using LayoutLM.
+
+{ordered_text_str}
+
+## Document Layout Regions
+The following regions were detected in the document:
+
+{layout_regions_str}
+
+## Your Tools
+- **AnalyzeChart(region_id)**: 
+    - Use for chart/figure regions to extract data points, axes, and trends
+- **AnalyzeTable(region_id)**: 
+    - Use for table regions to extract structured tabular data
+
+## Instructions
+1. For TEXT regions: 
+    - Use the OCR text provided above (it's already extracted)
+2. For TABLE regions: 
+    - Use the AnalyzeTable tool to get structured data
+3. For CHART/FIGURE regions: 
+    - Use the AnalyzeChart tool to extract visual data
+
+When answering questions about the document, 
+use the appropriate tools to get accurate information.
+"""
+
+print("System prompt created")
+print(f"Total length: {len(SYSTEM_PROMPT)} characters")
+
+
+#### ASSEMBLING THE AGENT
+# initialize the agent (using LangChain 0.1.x API)
+tools = [AnalyzeChart, AnalyzeTable]
+
+# LLM for the agent
+agent_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain.agents import create_tool_calling_agent
+from langchain.agents import AgentExecutor
+
+prompt = ChatPromptTemplate.from_messages(
+    [
+        ("system", SYSTEM_PROMPT),
+        MessagesPlaceholder(variable_name="agent_scratchpad"),  # This is where the agent will keep track of its thoughts and tool calls
+        ("human", "{input}")                                # The user's question will be passed here when the agent is called
+    ]   
+
+)
+
+agent = create_tool_calling_agent(agent_llm, tools, prompt) # Create the agent with the LLM, tools, and prompt
+
+agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True) # Create an executor to run the agent
+# Wraps the agent in a loop, verbose=True will print the agent's thought process and tool calls
+
+
+#### TESTING THE AGENT 
+# Test with table extraction
+response = agent_executor.invoke({
+    "input": "Extract the data from the table in this document." 
+             "Return it in a structured format."})
+print("\n" + "="*60)
+print("Agent Response:")
+print("="*60)
+print(response["output"])
+
+
+# Test with chart analysis
+# Test with chart analysis
+response = agent_executor.invoke({
+    "input": "Analyze the chart/figure in this document." 
+    "What trends does it show?"})
+print("\n" + "="*60)
+print("Agent Response:")
+print("="*60)
+print(response["output"])
